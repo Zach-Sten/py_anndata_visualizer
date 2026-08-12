@@ -1,3 +1,5 @@
+
+
 # Py_Anndata_Visualizer (PyAV)
 
 > Inspired by Xenium Explorer, Napari, and CellxGene. Designed for scientific research and exploratory data analysis.
@@ -228,7 +230,7 @@ import scanpy as sc
 adata = sc.datasets.visium_sge()
 
 # Create interactive visualizer
-create_adata_interface(adata, chunk_size = 10_000, figsize = (900,800)
+create_adata_interface(adata, chunk_size = 10_000, figsize = (900,800))
 ```
 
 ---
