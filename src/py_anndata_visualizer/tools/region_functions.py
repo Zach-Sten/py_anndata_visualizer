@@ -43,6 +43,135 @@ def _get_embedding_coords(adata, embedding: str = None):
     return None
 
 
+def _scratch(adata):
+    """In-memory scratch space on the adata object. Never written to .h5ad."""
+    return adata.__dict__.setdefault("_pyav_scratch", {})
+
+
+def _cache_get(adata, key):
+    """
+    Live {region_name: int64 index array} dict held in memory (NOT in adata.uns, so it
+    never bloats the .h5ad and is never JSON-encoded). A legacy JSON copy found in
+    adata.uns is migrated into memory once and removed from uns.
+    """
+    sc = _scratch(adata)
+    if key not in sc:
+        d = {}
+        raw = adata.uns.pop(key, None)
+        if raw is not None:
+            try:
+                obj = json.loads(raw) if isinstance(raw, str) else raw
+                d = {k: np.asarray(v, dtype=np.int64) for k, v in obj.items()}
+            except Exception:
+                d = {}
+        sc[key] = d
+    return sc[key]
+
+
+def _cache_set(adata, key, mapping):
+    _scratch(adata)[key] = {k: np.asarray(v, dtype=np.int64) for k, v in mapping.items()}
+    adata.uns.pop(key, None)
+
+
+def _first_nonempty(*cands):
+    for c in cands:
+        if c is not None and len(c) > 0:
+            return np.asarray(c, dtype=np.int64)
+    return np.empty(0, dtype=np.int64)
+
+
+class _SpatialIndex:
+    """Cells sorted by x, built once per coordinate array. A ring then costs
+    O(log N + cells in its x-strip) instead of O(N)."""
+    def __init__(self, coords):
+        self.coords = coords                      # held so the cache key can't be recycled
+        self.order = np.argsort(coords[:, 0], kind="stable")
+        self.xs = np.ascontiguousarray(coords[self.order, 0], dtype=float)
+        self.ys = np.ascontiguousarray(coords[self.order, 1], dtype=float)
+        self.memo = {}                            # ring-digest -> int64 cell indices
+        self.memo_size = 0
+
+    def query_ring(self, verts):
+        x0, y0 = verts.min(axis=0)
+        x1, y1 = verts.max(axis=0)
+        lo = np.searchsorted(self.xs, x0, side="left")
+        hi = np.searchsorted(self.xs, x1, side="right")
+        if hi <= lo:
+            return np.empty(0, dtype=np.int64)
+        ys = self.ys[lo:hi]
+        keep = np.flatnonzero((ys >= y0) & (ys <= y1)) + lo
+        if len(keep) == 0:
+            return np.empty(0, dtype=np.int64)
+        px, py = self.xs[keep], self.ys[keep]
+        try:
+            import shapely
+            poly = shapely.Polygon(verts)
+            if not poly.is_valid:
+                raise ValueError("invalid polygon")   # even-odd matplotlib test instead
+            inside = shapely.intersects_xy(poly, px, py)   # boundary counts as inside
+        except Exception:
+            from matplotlib.path import Path as MplPath
+            inside = MplPath(verts).contains_points(np.c_[px, py])
+        return self.order[keep[inside]]
+
+
+def _get_spatial_index(adata, all_coords):
+    """Per-adata cache (lives on the object, never written to h5ad). Rebuilt when the coord
+    array is replaced (layout changes assign a new obsm array) or sampled values differ."""
+    cache = adata.__dict__.setdefault("_pyav_spatial_cache", {}) if adata is not None else {}
+    base = all_coords.base if all_coords.base is not None else all_coords
+    key = (id(base), all_coords.shape)
+    idx = cache.get(key)
+    if idx is not None and len(all_coords):
+        probe = np.linspace(0, len(all_coords) - 1, 16).astype(int)
+        if not np.array_equal(idx.coords[probe], all_coords[probe]):
+            idx = None                            # mutated in place
+    if idx is None:
+        cache.clear()                             # keep at most one embedding's index
+        idx = cache[key] = _SpatialIndex(all_coords)
+    return idx
+
+
+def _cells_in_rings(all_coords, rings, adata=None):
+    """
+    Indices (sorted int64 array) of cells inside ANY ring. Uses a cached x-sorted spatial
+    index plus a per-polygon memo, so repeated saves of unchanged regions are free and a
+    first pass over hundreds of regions on millions of cells stays fast.
+    """
+    import hashlib
+    index = _get_spatial_index(adata, all_coords)
+    vlist = []
+    h = hashlib.blake2b(digest_size=16)
+    for ring in rings:
+        if len(ring) < 3:
+            continue
+        try:
+            v = np.asarray(ring, dtype=float)
+        except Exception as e:
+            print(f"[Regions] polygon test failed: {e}")
+            continue
+        vlist.append(v)
+        h.update(v.tobytes()); h.update(b"|")
+    digest = h.digest()
+    hit = index.memo.get(digest)
+    if hit is not None:
+        return hit
+    parts = []
+    for v in vlist:
+        try:
+            r = index.query_ring(v)
+            if len(r):
+                parts.append(r)
+        except Exception as e:
+            print(f"[Regions] polygon test failed: {e}")
+    out = np.unique(np.concatenate(parts)) if parts else np.empty(0, dtype=np.int64)
+    if index.memo_size > 50_000_000:              # bound memory
+        index.memo.clear(); index.memo_size = 0
+    index.memo[digest] = out
+    index.memo_size += len(out)
+    return out
+
+
 # =============================================================================
 # Region Functions (DBSCAN + Alpha Shape)
 # =============================================================================
@@ -107,8 +236,7 @@ def run_dbscan(data: Dict, adata=None, __sample_idx=None, __sample_id__=None, **
         print(f"[Regions] DBSCAN starting: {len(pending_samples)} samples, embedding='{embedding}'")
 
         # Load any existing cluster cache so regions from prior runs survive
-        existing_tmp = adata.uns.get("_dbscan_tmp", "{}")
-        adata.uns["_dbscan_tmp"] = existing_tmp if isinstance(existing_tmp, str) else _json.dumps(existing_tmp)
+        _cache_get(adata, "_dbscan_tmp")   # migrates any legacy uns copy into memory
         adata.uns["_dbscan_state"] = _json.dumps({
             "pending": pending_samples,
             "params": {
@@ -155,8 +283,7 @@ def run_dbscan(data: Dict, adata=None, __sample_idx=None, __sample_id__=None, **
     sample_cluster_info = []
     sample_noise = 0
 
-    raw_tmp = adata.uns.get("_dbscan_tmp", "{}")
-    cached = _json.loads(raw_tmp) if isinstance(raw_tmp, str) else raw_tmp
+    cached = _cache_get(adata, "_dbscan_tmp")   # live dict, mutated in place
 
     if len(global_indices) >= p["min_samples"]:
         coords = spatial[global_indices]
@@ -170,7 +297,7 @@ def run_dbscan(data: Dict, adata=None, __sample_idx=None, __sample_id__=None, **
 
         for label in unique_labels:
             name = f"{sample}_{label}_{p['category']}"
-            cell_indices = global_indices[labels == label].tolist()
+            cell_indices = global_indices[labels == label]
             cached[name] = cell_indices
             cx = float(spatial[cell_indices, 0].mean())
             cy = float(spatial[cell_indices, 1].mean())
@@ -184,7 +311,6 @@ def run_dbscan(data: Dict, adata=None, __sample_idx=None, __sample_id__=None, **
     state["noise_count"] = state.get("noise_count", 0) + sample_noise
     state["pending"] = pending
 
-    adata.uns["_dbscan_tmp"] = _json.dumps(cached)
     adata.uns["_dbscan_state"] = _json.dumps(state)
 
     # ── MORE SAMPLES REMAINING → progress response ─────────────────────────────
@@ -252,13 +378,9 @@ def compute_alpha_shapes(data: Dict, adata=None, __sample_idx=None, __sample_id_
         return {"type": "error", "message": "No clusters provided"}
 
     # Load full indices from server-side cache
-    raw_tmp = adata.uns.get("_dbscan_tmp")
-    if raw_tmp is None:
+    cached_clusters = _cache_get(adata, "_dbscan_tmp")
+    if not cached_clusters:
         return {"type": "error", "message": "No DBSCAN results cached — please re-run DBSCAN"}
-    try:
-        cached_clusters = _json.loads(raw_tmp) if isinstance(raw_tmp, str) else raw_tmp
-    except Exception as e:
-        return {"type": "error", "message": f"Failed to read DBSCAN cache: {e}"}
 
     # Get coordinates for the active embedding
     spatial = _get_embedding_coords(adata, embedding)
@@ -336,7 +458,7 @@ def compute_alpha_shapes(data: Dict, adata=None, __sample_idx=None, __sample_id_
 
             regions.append({
                 "name": name,
-                "indices": canvas_indices,
+                "indices": np.asarray(canvas_indices).tolist(),
                 "count": n,
                 "polygons": polygon_data,
                 "centroid_x": float(canvas_coords[:, 0].mean()),
@@ -398,23 +520,10 @@ def save_region_masks(data: Dict, adata=None, __sample_idx=None, __sample_id__=N
     polygons_data = payload.get("polygons", [])
     metadata = payload.get("metadata", {})
 
-    # Load full indices — prefer _sel_idx_cache_ (all cells in polygon via PIP)
-    # over _dbscan_tmp (only the seed cell type used to compute the shape).
-    sel_cache = {}
-    raw_sel = adata.uns.get("_sel_idx_cache_")
-    if raw_sel is not None:
-        try:
-            sel_cache = _json.loads(raw_sel) if isinstance(raw_sel, str) else raw_sel
-        except Exception:
-            pass
-
-    dbscan_cache = {}
-    raw_tmp = adata.uns.get("_dbscan_tmp")
-    if raw_tmp is not None:
-        try:
-            dbscan_cache = _json.loads(raw_tmp) if isinstance(raw_tmp, str) else raw_tmp
-        except Exception:
-            pass
+    # Full indices live in memory (never adata.uns): prefer _sel_idx_cache_ (all cells in
+    # polygon via PIP) over _dbscan_tmp (only the seed cell type used to compute the shape).
+    sel_cache = _cache_get(adata, "_sel_idx_cache_")
+    dbscan_cache = _cache_get(adata, "_dbscan_tmp")
 
     # Build a clean structure for storage
     masks_store = {
@@ -451,37 +560,34 @@ def save_region_masks(data: Dict, adata=None, __sample_idx=None, __sample_id__=N
     embedding_key = data.get("embedding")
     all_coords = _get_embedding_coords(adata, embedding_key)
     if all_coords is not None:
-        from matplotlib.path import Path as MplPath
         pip_cache = {}
         for pname, pdata in poly_lookup.items():
             rings = pdata.get("polygons", [])
             if not rings:
                 continue
-            in_mask = np.zeros(len(all_coords), dtype=bool)
-            for ring in rings:
-                if len(ring) >= 3:
-                    try:
-                        in_mask |= MplPath(np.array(ring, dtype=float)).contains_points(all_coords)
-                    except Exception:
-                        pass
-            hit = np.where(in_mask)[0].tolist()
-            if hit:
+            hit = _cells_in_rings(all_coords, rings, adata)
+            if len(hit):
                 pip_cache[pname] = hit
-        # Merge into sel_cache so save-to-obs also picks up the new values
+        # Merge into the in-memory cache so save-to-obs also picks up the new values
         sel_cache.update(pip_cache)
-        adata.uns["_sel_idx_cache_"] = _json.dumps(sel_cache)
     else:
         pip_cache = {}
 
     # Store regions with full indices (from cache) and polygon geometry
     for rname, rdata in regions_data.items():
         # Prefer PIP result (all cells in polygon) → DBSCAN seed cache → JS-side capped sample
-        full_indices = pip_cache.get(rname) or sel_cache.get(rname) or dbscan_cache.get(rname) or rdata.get("indices", [])
+        full_indices = _first_nonempty(pip_cache.get(rname), sel_cache.get(rname),
+                                       dbscan_cache.get(rname), rdata.get("indices", []))
         region_entry = {
-            "indices": full_indices,
+            "count": int(len(full_indices)),
             "visible": rdata.get("visible", True),
             "tool": rdata.get("tool", "region"),
         }
+        # Indices that PIP derived from the polygon are NOT persisted: load re-derives them
+        # (cached + fast), which keeps adata.uns / the .h5ad small. Regions without a
+        # polygon-derived membership keep their explicit indices.
+        if rname not in pip_cache:
+            region_entry["indices"] = full_indices.tolist()
         # Attach polygon data if available
         if rname in poly_lookup:
             region_entry["polygons"] = poly_lookup[rname]["polygons"]
@@ -495,7 +601,7 @@ def save_region_masks(data: Dict, adata=None, __sample_idx=None, __sample_id__=N
     
     total_regions = len(masks_store["regions"])
     total_groups = len(masks_store["groups"])
-    total_cells = sum(len(r.get("indices", [])) for r in masks_store["regions"].values())
+    total_cells = sum(r.get("count", 0) for r in masks_store["regions"].values())
     
     print(f"[Regions] Saved {total_regions} region masks ({total_groups} groups, {total_cells} cells) to adata.uns['region_masks']")
     
@@ -528,7 +634,7 @@ def _detect_stored_embedding(polygons_for_canvas, full_indices, adata):
     best_dist = float("inf")
     name = entry["name"]
     indices = full_indices.get(name, [])
-    if not indices:
+    if len(indices) == 0:
         return "spatial"
 
     for key in adata.obsm.keys():
@@ -575,7 +681,7 @@ def _transform_polygons_to_embedding(polygons_for_canvas, full_indices, adata,
     for entry in polygons_for_canvas:
         name = entry["name"]
         indices = full_indices.get(name, [])
-        if not indices or not entry.get("polygons"):
+        if len(indices) == 0 or not entry.get("polygons"):
             transformed.append(entry)
             continue
 
@@ -635,9 +741,9 @@ def load_region_masks(data: Dict, adata=None, __sample_idx=None, __sample_id__=N
 
     if "selections" in masks_store:
         raw_items = masks_store.get("selections", {})
-        full_indices = {n: s.get("indices", []) for n, s in raw_items.items()}
+        full_indices = {n: np.asarray(s.get("indices", []), dtype=np.int64) for n, s in raw_items.items()}
         regions = {
-            n: {"indices": idx[:_MAX_IDX], "count": len(idx), "visible": True, "tool": "region"}
+            n: {"indices": idx[:_MAX_IDX].tolist(), "count": len(idx), "visible": True, "tool": "region"}
             for n, idx in full_indices.items()
         }
         polygons_for_canvas = []
@@ -645,15 +751,27 @@ def load_region_masks(data: Dict, adata=None, __sample_idx=None, __sample_id__=N
     else:
         raw_regions = masks_store.get("regions", {})
         metadata = masks_store.get("metadata", {})
-        full_indices = {n: r.get("indices", []) for n, r in raw_regions.items()}
+        full_indices = {}
+        derive_coords = None
+        for n, r in raw_regions.items():
+            if "indices" in r:
+                full_indices[n] = np.asarray(r["indices"], dtype=np.int64)
+            elif r.get("polygons"):
+                # Slim format: membership is derived from the polygon in the embedding it was drawn in
+                if derive_coords is None:
+                    derive_coords = _get_embedding_coords(adata, metadata.get("embedding"))
+                full_indices[n] = (_cells_in_rings(derive_coords, r["polygons"], adata)
+                                   if derive_coords is not None else np.empty(0, dtype=np.int64))
+            else:
+                full_indices[n] = np.empty(0, dtype=np.int64)
         regions = {
-            n: {"indices": full_indices[n][:_MAX_IDX], "count": len(full_indices[n]), "visible": r.get("visible", True), "tool": r.get("tool", "region")}
+            n: {"indices": full_indices[n][:_MAX_IDX].tolist(), "count": len(full_indices[n]), "visible": r.get("visible", True), "tool": r.get("tool", "region")}
             for n, r in raw_regions.items()
         }
         polygons_for_canvas = [
             {"name": n, "polygons": r["polygons"],
              "centroid_x": r.get("centroid_x"), "centroid_y": r.get("centroid_y"),
-             "indices": full_indices[n][:_MAX_IDX]}
+             "indices": full_indices[n][:_MAX_IDX].tolist()}
             for n, r in raw_regions.items() if r.get("polygons")
         ]
 
@@ -669,8 +787,8 @@ def load_region_masks(data: Dict, adata=None, __sample_idx=None, __sample_id__=N
             target_embedding=embedding,
         )
 
-    # Cache full indices server-side for save-to-obs operations
-    adata.uns["_sel_idx_cache_"] = _json.dumps(full_indices)
+    # Cache full indices server-side (memory only) for save-to-obs operations
+    _cache_set(adata, "_sel_idx_cache_", full_indices)
 
     total_regions = len(regions)
     total_groups = len(groups)
@@ -741,12 +859,7 @@ def recompute_region_polygons(data: Dict, adata=None, __sample_idx=None, __sampl
     import json as _json
     full_idx_cache = {}
     for src_key in ("_sel_idx_cache_", "_dbscan_tmp"):
-        raw = adata.uns.get(src_key)
-        if raw is not None:
-            try:
-                full_idx_cache.update(_json.loads(raw) if isinstance(raw, str) else raw)
-            except Exception:
-                pass
+        full_idx_cache.update(_cache_get(adata, src_key))
 
     results = []
     failed = []
@@ -754,7 +867,7 @@ def recompute_region_polygons(data: Dict, adata=None, __sample_idx=None, __sampl
     for region in regions_list:
         name = region["name"]
         # Prefer full cached indices over the (possibly capped) JS-sent ones
-        indices = full_idx_cache.get(name) or region["indices"]
+        indices = _first_nonempty(full_idx_cache.get(name), region["indices"])
 
         if len(indices) < 3:
             failed.append({"name": name, "reason": f"Too few cells ({len(indices)})"})
@@ -785,7 +898,7 @@ def recompute_region_polygons(data: Dict, adata=None, __sample_idx=None, __sampl
                     "polygons": polygons_list,
                     "centroid_x": cx,
                     "centroid_y": cy,
-                    "indices": indices,
+                    "indices": np.asarray(indices).tolist(),
                 })
             else:
                 failed.append({"name": name, "reason": "No valid polygons"})
@@ -855,19 +968,7 @@ def recapture_region_cells(data: Dict, adata=None, __sample_idx=None, __sample_i
             continue
 
         # Union of all rings: a cell is "inside" if it's inside ANY ring
-        in_mask = np.zeros(n_cells, dtype=bool)
-        for ring in poly_rings:
-            if len(ring) < 3:
-                continue
-            verts = np.array(ring, dtype=float)
-            try:
-                path = MplPath(verts)
-                in_ring = path.contains_points(all_coords)
-                in_mask |= in_ring
-            except Exception as e:
-                print(f"[Regions] Recapture polygon error for '{name}': {e}")
-
-        indices = np.where(in_mask)[0].tolist()
+        indices = _cells_in_rings(all_coords, poly_rings, adata)
         count = len(indices)
 
         if count == 0:
@@ -877,15 +978,15 @@ def recapture_region_cells(data: Dict, adata=None, __sample_idx=None, __sample_i
         cx = float(all_coords[indices, 0].mean())
         cy = float(all_coords[indices, 1].mean())
         results[name] = {
-            "indices": indices,
+            "indices": indices.tolist(),
             "count": count,
             "centroid_x": cx,
             "centroid_y": cy,
         }
 
     # Update _sel_idx_cache_ with the newly recaptured full indices
-    full_cache = {name: rd["indices"] for name, rd in results.items()}
-    adata.uns["_sel_idx_cache_"] = _json.dumps(full_cache)
+    _cache_get(adata, "_sel_idx_cache_").update(
+        {name: np.asarray(rd["indices"], dtype=np.int64) for name, rd in results.items()})
 
     print(f"[Regions] Recaptured: {len(results)} succeeded, {len(failed)} failed")
 
@@ -1096,7 +1197,7 @@ def load_manual_masks(data: Dict, adata=None, __sample_idx=None, __sample_id__=N
                                             for v in entry["polygons"][0]]
 
     # Cache full indices server-side
-    adata.uns["_sel_idx_cache_"] = _json.dumps(full_indices)
+    _cache_set(adata, "_sel_idx_cache_", full_indices)
 
     # Build selections for the JS payload.
     selections = {}
@@ -1229,21 +1330,11 @@ def rename_region_mask(data: Dict, adata=None, __sample_idx=None, __sample_id__=
     if not old_name or not new_name or old_name == new_name:
         return {"type": "rename_region_mask_ok", "old_name": old_name, "new_name": new_name}
 
-    def _rename_in_json_uns(key):
-        raw = adata.uns.get(key)
-        if raw is None:
-            return
-        try:
-            cache = _json.loads(raw) if isinstance(raw, str) else raw
-        except Exception:
-            return
+    # In-memory flat caches: {name: indices}
+    for key in ("_dbscan_tmp", "_sel_idx_cache_"):
+        cache = _cache_get(adata, key)
         if old_name in cache:
             cache[new_name] = cache.pop(old_name)
-            adata.uns[key] = _json.dumps(cache)
-
-    # Patch flat caches: _dbscan_tmp and _sel_idx_cache_ are {name: [indices]}
-    _rename_in_json_uns("_dbscan_tmp")
-    _rename_in_json_uns("_sel_idx_cache_")
 
     # Patch region_masks uns store: regions dict is {name: {...}}
     raw_masks = adata.uns.get("region_masks")
@@ -1303,37 +1394,27 @@ def save_region_group_to_obs(data: Dict, adata=None, __sample_idx=None, __sample
     embedding_key = data.get("embedding")
     all_coords = _get_embedding_coords(adata, embedding_key)
 
-    # Fallback caches (used only when polygon data is missing)
-    sel_idx_cache = {}
-    raw_sel = adata.uns.get("_sel_idx_cache_")
-    if raw_sel is not None:
-        try:
-            sel_idx_cache = _json.loads(raw_sel) if isinstance(raw_sel, str) else raw_sel
-        except Exception:
-            pass
+    # Fallback caches (only parsed if some region has no polygon geometry — they can be
+    # tens of MB of JSON, so never parse them on the fast path).
+    _fallback = {}
 
-    dbscan_cache = {}
-    raw_tmp = adata.uns.get("_dbscan_tmp", "{}")
-    try:
-        dbscan_cache = _json.loads(raw_tmp) if isinstance(raw_tmp, str) else raw_tmp
-    except Exception:
-        pass
-
-    region_masks_cache = {}
-    raw_masks = adata.uns.get("region_masks")
-    if raw_masks is not None:
-        try:
-            masks_store = _json.loads(raw_masks) if isinstance(raw_masks, str) else raw_masks
-            for rname, rdata in masks_store.get("regions", {}).items():
-                region_masks_cache[rname] = rdata.get("indices", [])
-        except Exception:
-            pass
+    def _fallback_indices(rname):
+        if not _fallback:
+            raw = adata.uns.get("region_masks")
+            try:
+                masks_store = (_json.loads(raw) if isinstance(raw, str) else raw) or {}
+            except Exception:
+                masks_store = {}
+            _fallback["sel"] = _cache_get(adata, "_sel_idx_cache_")
+            _fallback["db"] = _cache_get(adata, "_dbscan_tmp")
+            _fallback["masks"] = {n: r.get("indices", []) for n, r in masks_store.get("regions", {}).items()}
+        return _first_nonempty(_fallback["sel"].get(rname), _fallback["db"].get(rname),
+                               _fallback["masks"].get(rname))
 
     n_cells = adata.n_obs
-    new_column = pd.Series([np.nan] * n_cells, index=adata.obs.index, dtype="object")
+    codes = np.full(n_cells, -1, dtype=np.int32)
+    labeled_names = list(dict.fromkeys(region_names))
     total_labeled = 0
-
-    from matplotlib.path import Path as MplPath
 
     for rname in region_names:
         rings = poly_lookup.get(rname, [])
@@ -1341,33 +1422,27 @@ def save_region_group_to_obs(data: Dict, adata=None, __sample_idx=None, __sample
 
         # Primary: PIP against ALL cells using polygon geometry from JS
         if rings and all_coords is not None:
-            in_mask = np.zeros(n_cells, dtype=bool)
-            for ring in rings:
-                if len(ring) >= 3:
-                    try:
-                        in_mask |= MplPath(np.array(ring, dtype=float)).contains_points(all_coords)
-                    except Exception:
-                        pass
-            hit = np.where(in_mask)[0].tolist()
-            if hit:
+            hit = _cells_in_rings(all_coords, rings, adata)
+            if len(hit):
                 indices = hit
 
         # Fallbacks when no polygon geometry available
-        if not indices:
-            indices = sel_idx_cache.get(rname) or dbscan_cache.get(rname) or region_masks_cache.get(rname, [])
+        if indices is None:
+            indices = _fallback_indices(rname)
 
-        if not indices:
+        if len(indices) == 0:
             print(f"[RegionToObs] Warning: no indices found for region '{rname}'")
             continue
 
-        for idx in indices:
-            if 0 <= idx < n_cells:
-                new_column.iloc[idx] = rname
-        total_labeled += len(indices)
+        idx_arr = np.asarray(indices, dtype=np.int64)
+        idx_arr = idx_arr[(idx_arr >= 0) & (idx_arr < n_cells)]
+        codes[idx_arr] = labeled_names.index(rname)
+        total_labeled += len(idx_arr)
 
-    adata.obs[group_name] = pd.Categorical(new_column)
+    adata.obs[group_name] = pd.Categorical.from_codes(
+        codes, categories=pd.Index(labeled_names, dtype=object)).remove_unused_categories()
 
-    labeled_count = int(new_column.notna().sum())
+    labeled_count = int((codes >= 0).sum())
     print(f"[RegionToObs] Saved '{group_name}' to adata.obs: {labeled_count} cells labeled across {len(region_names)} regions")
 
     return {

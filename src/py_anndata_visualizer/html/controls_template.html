@@ -584,6 +584,10 @@
     }
     .region-group-name:focus{ outline:none; background:rgba(255,255,255,0.5); border-radius:2px; }
     .region-group-count{ font-size:var(--fs-xs); color:#14b8a6; font-weight:400; }
+    .region-group-save-btn{ transition:background .15s, color .15s; text-align:center; }
+    .region-group-save-btn.saving{ background:rgba(234,179,8,0.18) !important; border-color:rgba(234,179,8,0.5) !important; color:#854d0e !important; cursor:progress !important; }
+    .region-group-save-btn.saved{ background:rgba(34,197,94,0.35) !important; color:#14532d !important; }
+    .region-group-save-btn.failed{ background:rgba(239,68,68,0.15) !important; border-color:rgba(239,68,68,0.5) !important; color:#991b1b !important; }
     .region-group-remove{
       width:16px;height:16px;display:flex;align-items:center;justify-content:center;
       background:rgba(20,184,166,0.1);border-radius:50%;font-size:var(--fs-small);color:#14b8a6;
@@ -965,6 +969,24 @@
               <button class="btn-secondary" id="saveColorsBtn" title="Save colors to adata.uns">Save colors</button>
             </div>
             <div id="legend" class="legend"></div>
+          </div>
+        </div>
+
+        <!-- Composition subsection: stacked bar of Color-By categories per sample -->
+        <div style="margin-top:12px;">
+          <div class="subsection-header" onclick="toggleSection('composition')">
+            <span class="section-arrow" id="composition-arrow">▶</span>
+            <span class="subsection-title">Composition (stacked bar)</span>
+          </div>
+          <div class="section-content" id="composition-content">
+            <div style="font-size:10px;color:#888;line-height:1.4;margin-bottom:2px;">
+              Cells per sample, stacked by the current Color By column. Opens below the canvas.
+            </div>
+            <div class="btn-row">
+              <button class="btn-primary" id="stackBarBtn">Plot</button>
+              <button class="btn-secondary" id="hideStackBarBtn">Hide</button>
+            </div>
+            <div id="stackBarStatus" style="font-size:10px;color:#888;margin-top:4px;line-height:1.4;"></div>
           </div>
         </div>
         
@@ -3224,31 +3246,37 @@
       `;
       saveBtn.onclick = (e) => {
         e.stopPropagation();
-        // Build mapping: cell index -> selection name
-        const columnData = {};
+        // Send shapes (not per-cell dicts): Python resolves ALL cells, including
+        // ones the browser hasn't loaded yet. Indices are only a fallback.
+        const selectionsPayload = [];
+        let browserCount = 0;
         group.selections.forEach(selName => {
           const sel = STATE.selection.selections[selName];
-          if (sel && sel.indices) {
-            sel.indices.forEach(idx => {
-              columnData[idx] = selName;
-            });
-          }
+          if (!sel) return;
+          const hasIdx = sel.indices && sel.indices.length > 0;
+          if (!hasIdx && !sel.path) return;
+          browserCount += hasIdx ? sel.indices.length : 0;
+          selectionsPayload.push({
+            name: selName, tool: sel.tool || null, path: sel.path || null,
+            embedding: sel.pathEmbedding || null,
+            indices: sel.path ? [] : Array.from(sel.indices || [])
+          });
         });
-        
-        if (Object.keys(columnData).length === 0) {
+
+        if (selectionsPayload.length === 0) {
           alert("No cells in selections to save");
           return;
         }
-        
+
         window.parent.postMessage({
           type: "save_obs_column",
           iframeId: window.frameElement?.id || "",
           columnName: groupName,
-          columnData: columnData
+          selections: selectionsPayload
         }, "*");
 
         pushHistory("save_obs", `Save selections as obs column: "${groupName}"`);
-        alert(`Saved "${groupName}" to adata.obs!\n${Object.keys(columnData).length} cells labeled.`);
+        alert(`Saving "${groupName}" to adata.obs (${selectionsPayload.length} selections). Cells are resolved on the server; check the notebook output for the final count.`);
       };
       header.appendChild(saveBtn);
       
@@ -3800,6 +3828,48 @@
       return chip;
     }
     
+    // ── Save-to-obs button state (shows animated dots until Python confirms) ──
+    const groupSaveState = {};   // groupName -> { phase: "saving"|"done"|"error", t0, timeout }
+    let _saveDots = 1;
+    const _SAVE_MIN_MS = 700;    // keep the dots visible long enough to register
+    const _SAVE_TIMEOUT_MS = 180000;
+
+    function applyGroupSaveBtn(btn, groupName) {
+      const st = groupSaveState[groupName];
+      btn.classList.toggle("saving", !!st && st.phase === "saving");
+      btn.classList.toggle("saved", !!st && st.phase === "done");
+      btn.classList.toggle("failed", !!st && st.phase === "error");
+      btn.disabled = !!st && st.phase === "saving";
+      if (!st) btn.textContent = "Save";
+      else if (st.phase === "saving") btn.textContent = "Saving" + ".".repeat(_saveDots);
+      else if (st.phase === "done") btn.textContent = "✓ Saved";
+      else btn.textContent = "Failed – retry";
+    }
+
+    function refreshGroupSaveBtns() {
+      document.querySelectorAll(".region-group-save-btn").forEach(b => applyGroupSaveBtn(b, b.dataset.group));
+    }
+
+    setInterval(() => {
+      _saveDots = (_saveDots % 3) + 1;
+      document.querySelectorAll(".region-group-save-btn.saving").forEach(b => applyGroupSaveBtn(b, b.dataset.group));
+    }, 350);
+
+    function finishGroupSave(groupName, phase, statusMsg, statusType, historyMsg) {
+      const st = groupSaveState[groupName];
+      if (!st) return;
+      clearTimeout(st.timeout);
+      const wait = Math.max(0, _SAVE_MIN_MS - (Date.now() - st.t0));
+      setTimeout(() => {
+        st.phase = phase;
+        refreshGroupSaveBtns();
+        showRegionStatus(statusMsg, statusType);
+        if (historyMsg) pushHistory("save_obs", historyMsg);
+        setTimeout(() => { if (groupSaveState[groupName] === st) { delete groupSaveState[groupName]; refreshGroupSaveBtns(); } },
+                   phase === "done" ? 2500 : 6000);
+      }, wait);
+    }
+
     function renderRegionGroups() {
       const container = document.getElementById("regionGroupContainer");
       if (!container) return;
@@ -3855,21 +3925,24 @@
         
         // Save button
         const saveBtn = document.createElement("button");
-        saveBtn.textContent = "Save";
+        saveBtn.className = "region-group-save-btn";
+        saveBtn.dataset.group = groupName;
         saveBtn.title = "Save to adata.obs as column '" + groupName + "'";
         saveBtn.style.cssText = `
           background:rgba(34,197,94,0.15);border:1px solid rgba(34,197,94,0.4);
           border-radius:4px;padding:2px 8px;font-size:9px;font-weight:700;
-          color:#166534;cursor:pointer;margin-left:auto;
+          color:#166534;cursor:pointer;margin-left:auto;min-width:64px;
         `;
+        applyGroupSaveBtn(saveBtn, groupName);
         saveBtn.onclick = (e) => {
           e.stopPropagation();
+          if (groupSaveState[groupName] && groupSaveState[groupName].phase === "saving") return;
           const regionNames = group.selections.filter(selName => {
             const sel = STATE.regions.regionSelections[selName];
             return sel && (sel.count > 0 || (sel.indices && sel.indices.length > 0));
           });
           if (regionNames.length === 0) {
-            alert("No cells in regions to save");
+            showRegionStatus("No cells in regions to save.", "error");
             return;
           }
           // Collect polygon geometry for each region so Python can do a
@@ -3878,6 +3951,11 @@
             const rp = (STATE.regions.regionPolygons || []).find(p => p.name === n);
             return rp ? { name: n, polygons: rp.polygons } : { name: n, polygons: [] };
           });
+          const st = groupSaveState[groupName] = { phase: "saving", t0: Date.now(), timeout: null };
+          st.timeout = setTimeout(() => finishGroupSave(groupName, "error",
+            `Saving "${groupName}" timed out — check the kernel, then retry.`, "error"), _SAVE_TIMEOUT_MS);
+          applyGroupSaveBtn(saveBtn, groupName);
+          showRegionStatus(`Saving "${groupName}" to adata.obs…`, "");
           window.parent.postMessage({
             type: "save_region_group_to_obs",
             iframeId: window.frameElement?.id || "",
@@ -3885,11 +3963,6 @@
             region_names: regionNames,
             polygons: regionPolygons,
           }, "*");
-          const totalCells = regionNames.reduce((sum, n) => {
-            const s = STATE.regions.regionSelections[n];
-            return sum + (s ? (s.count || (s.indices && s.indices.length) || 0) : 0);
-          }, 0);
-          alert(`Saving "${groupName}" to adata.obs — ${totalCells.toLocaleString()} cells across ${regionNames.length} regions.`);
         };
         header.appendChild(saveBtn);
         
@@ -4145,6 +4218,21 @@
       // Hide processing overlay on any error response
       if (data.type === "error") {
         window.parent.postMessage({ type: "hide_processing" }, "*");
+        // A failed save must not leave the button stuck on "Saving..."
+        Object.keys(groupSaveState).forEach(g => {
+          if (groupSaveState[g].phase === "saving")
+            finishGroupSave(g, "error", `Saving "${g}" failed: ${data.message || "unknown error"}`, "error");
+        });
+      }
+
+      // Region group → adata.obs confirmed by Python
+      if (data.type === "region_group_obs_saved") {
+        finishGroupSave(
+          data.group_name, "done",
+          `Saved "${data.group_name}" to adata.obs — ${(data.labeled_cells || 0).toLocaleString()} cells in ${data.region_count} regions`,
+          "success",
+          `Saved region group "${data.group_name}" → adata.obs (${(data.labeled_cells || 0).toLocaleString()} cells)`
+        );
       }
       
       // DBSCAN per-sample progress — advance bar and fire next sample
@@ -4567,18 +4655,72 @@
       }, "*");
     }
     
+    // ── Composition (stacked bar) ──
+    (function initStackedBar() {
+      const btn = document.getElementById("stackBarBtn");
+      const hideBtn = document.getElementById("hideStackBarBtn");
+      const statusEl = document.getElementById("stackBarStatus");
+      if (!btn) return;
+      let pending = false, timer = null;
+      const frameId = () => (window.frameElement ? window.frameElement.id : "");
+      const setStatus = (msg, color) => { statusEl.textContent = msg || ""; statusEl.style.color = color || "#888"; };
+      const done = () => { pending = false; clearTimeout(timer); btn.disabled = false; btn.textContent = "Plot"; };
+
+      btn.addEventListener("click", () => {
+        if (pending) return;
+        if (!STATE.obs.column || STATE.obs.mode !== "categorical") {
+          setStatus("Color by a categorical obs column first (Observations → Apply).", "#dc2626");
+          return;
+        }
+        pending = true; btn.disabled = true; btn.textContent = "Plotting…";
+        setStatus("Counting cells per sample…");
+        timer = setTimeout(() => { done(); setStatus("Timed out — check the kernel and retry.", "#dc2626"); }, 60000);
+        window.parent.postMessage({ type: "compute_stacked_bar", iframeId: frameId(), column: STATE.obs.column }, "*");
+      });
+
+      hideBtn.addEventListener("click", () => {
+        window.parent.postMessage({ type: "hide_stacked_bar", iframeId: frameId() }, "*");
+      });
+
+      window.addEventListener("pythonResponse", (event) => {
+        const data = event.detail;
+        if (!data) return;
+        if (data.type === "stacked_bar_result") {
+          done();
+          // Same colors as the legend, matched by category name
+          const colors = data.categories.map(c => getColorForCategory(c));
+          window.parent.postMessage({ ...data, colors, iframeId: frameId() }, "*");
+          setStatus(`${data.samples.length} samples × ${data.categories.length} types` +
+                    (data.dropped_cells ? ` · ${data.dropped_cells.toLocaleString()} cells without a value skipped` : ""), "#16a34a");
+          pushHistory("stacked_bar", `Composition: ${data.column} by ${data.sample_col}`);
+        } else if (data.type === "error" && pending) {
+          done();
+          setStatus(data.message || "Failed to compute composition.", "#dc2626");
+        }
+      });
+    })();
+
     // Save region masks button
     const saveRegionMasksBtn = document.getElementById("saveRegionMasksBtn");
     if (saveRegionMasksBtn) {
       saveRegionMasksBtn.addEventListener("click", () => {
         const groups = STATE.regions.regionGroups || {};
-        const regions = STATE.regions.regionSelections || {};
-        const polygons = STATE.regions.regionPolygons || [];
+        const polygons = (STATE.regions.regionPolygons || []).map(p => {
+          const { indices, ...geom } = p;          // Python re-derives membership from the polygon
+          return geom;
+        });
+        const hasPoly = new Set(polygons.filter(p => p.polygons && p.polygons.length).map(p => p.name));
+        const regions = {};
+        Object.entries(STATE.regions.regionSelections || {}).forEach(([n, r]) => {
+          // Regions with polygon geometry don't need their (capped) index list sent at all
+          regions[n] = hasPoly.has(n) ? { ...r, indices: [] } : r;
+        });
         
         if (Object.keys(regions).length === 0) {
           showRegionStatus("No region masks to save.", "error");
           return;
         }
+        showRegionStatus("Saving region masks…", "");
         
         // Send as a single JSON-encoded payload to avoid bridge serialization issues
         const payload = JSON.stringify({

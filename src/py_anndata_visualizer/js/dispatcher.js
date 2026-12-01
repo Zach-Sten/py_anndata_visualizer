@@ -68,11 +68,18 @@
     const pollLabel = "_poll_" + iframeId + "__" + req.buttonId;
     const dataLabel = "_data_" + iframeId + "_" + req.buttonId;
 
-    findAndSetInput(dataLabel, JSON.stringify(req.data));
+    const dataSet = findAndSetInput(dataLabel, JSON.stringify(req.data));
 
     setTimeout(() => {{
-      findAndClick(pollLabel);
-      setTimeout(() => {{ busy = false; }}, 100);
+      const clicked = dataSet && findAndClick(pollLabel);
+      if (!clicked) {{
+        // Bridge widget not in the DOM yet (or momentarily re-rendering): retry instead of
+        // silently dropping the request. ~12s of retries before giving up loudly.
+        req._tries = (req._tries || 0) + 1;
+        if (req._tries < 40) q.unshift(req);
+        else console.error("[Dispatcher] Gave up on", req.buttonId, "- bridge widget never appeared");
+      }}
+      setTimeout(() => {{ busy = false; }}, clicked ? 100 : 300);
     }}, 150);
   }}
 

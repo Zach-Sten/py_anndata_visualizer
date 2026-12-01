@@ -158,30 +158,82 @@ def get_obs_column(data: Dict, adata=None, __sample_idx=None, **kwargs) -> Dict:
     }
 
 
+def _shape_mask(coords, tool, path):
+    """Vectorised point-in-shape test over ALL cells (path is in embedding/data coords)."""
+    from matplotlib.path import Path as MplPath
+    n = len(coords)
+    if not path or len(path) < 2:
+        return np.zeros(n, dtype=bool)
+    pts = np.asarray(path, dtype=float)
+    if tool == "rectangle":
+        (x1, y1), (x2, y2) = pts[0], pts[1]
+        return ((coords[:, 0] >= min(x1, x2)) & (coords[:, 0] <= max(x1, x2)) &
+                (coords[:, 1] >= min(y1, y2)) & (coords[:, 1] <= max(y1, y2)))
+    if tool == "circle":
+        cx, cy = pts[0]
+        rx = abs(pts[1][0] - cx)
+        ry = abs(pts[2][1] - cy) if len(pts) > 2 else rx
+        if rx <= 0 or ry <= 0:
+            return np.zeros(n, dtype=bool)
+        return ((coords[:, 0] - cx) / rx) ** 2 + ((coords[:, 1] - cy) / ry) ** 2 <= 1
+    if len(pts) < 3:
+        return np.zeros(n, dtype=bool)
+    return MplPath(pts).contains_points(coords)
+
+
 def save_obs_column(data: Dict, adata=None, __sample_idx=None, **kwargs) -> Dict:
-    """Save folder selections as a new categorical column in adata.obs."""
+    """
+    Save a group of manual selections as a categorical column in adata.obs.
+
+    Preferred payload: ``selections`` = [{name, tool, path, embedding, indices}]. Cells are
+    resolved server-side by testing ALL cells against each selection's shape, so cells the
+    browser never loaded (5M+ datasets load progressively) are still labelled. Falls back to
+    the browser-sent ``indices`` (or legacy ``columnData``) when a shape can't be evaluated.
+    """
+    from .region_functions import _get_embedding_coords
+
     column_name = data.get("columnName", "selection_group")
-    column_data = data.get("columnData", {})
-    
     if adata is None:
         return {"type": "error", "message": "No adata provided"}
-    
+
     n_cells = adata.n_obs
-    new_column = pd.Series([np.nan] * n_cells, index=adata.obs.index, dtype='object')
-    
-    for idx_str, sel_name in column_data.items():
-        idx = int(idx_str)
-        if 0 <= idx < n_cells:
-            new_column.iloc[idx] = sel_name
-    
-    adata.obs[column_name] = new_column
-    adata.obs[column_name] = pd.Categorical(adata.obs[column_name])
-    
-    print(f"✓ Saved '{column_name}' to adata.obs")
-    print(f"  Categories: {list(adata.obs[column_name].cat.categories)}")
-    print(f"  NaN count: {adata.obs[column_name].isna().sum()}")
-    
-    return {"type": "success"}
+    selections = data.get("selections")
+    if isinstance(selections, str):
+        selections = json.loads(selections)
+
+    if selections:
+        names = [s["name"] for s in selections]
+        codes = np.full(n_cells, -1, dtype=np.int32)
+        default_emb = data.get("embedding")
+        for i, sel in enumerate(selections):   # later selections win on overlap
+            hit = None
+            coords = _get_embedding_coords(adata, sel.get("embedding") or default_emb)
+            if coords is not None and sel.get("path"):
+                try:
+                    hit = np.flatnonzero(_shape_mask(coords, sel.get("tool"), sel["path"]))
+                except Exception as e:
+                    print(f"[SaveObs] shape test failed for '{sel['name']}': {e}")
+            if hit is None or len(hit) == 0:
+                hit = np.asarray(sel.get("indices") or [], dtype=np.int64)
+                hit = hit[(hit >= 0) & (hit < n_cells)]
+            codes[hit] = i
+    else:  # legacy payload: {idx: name}
+        column_data = data.get("columnData", {})
+        names = list(dict.fromkeys(column_data.values()))
+        lut = {n: i for i, n in enumerate(names)}
+        codes = np.full(n_cells, -1, dtype=np.int32)
+        if column_data:
+            idx = np.fromiter((int(k) for k in column_data), dtype=np.int64, count=len(column_data))
+            vals = np.fromiter((lut[v] for v in column_data.values()), dtype=np.int32, count=len(column_data))
+            ok = (idx >= 0) & (idx < n_cells)
+            codes[idx[ok]] = vals[ok]
+
+    col = pd.Categorical.from_codes(codes, categories=pd.Index(names, dtype=object)).remove_unused_categories()
+    adata.obs[column_name] = col
+    labeled = int((codes >= 0).sum())
+    print(f"✓ Saved '{column_name}' to adata.obs ({labeled:,} cells labeled)")
+    print(f"  Categories: {list(col.categories)}")
+    return {"type": "success", "labeled_cells": labeled}
 
 
 def save_color_scheme(data: Dict, adata=None, __sample_idx=None, **kwargs) -> Dict:

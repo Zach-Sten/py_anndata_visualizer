@@ -24,6 +24,8 @@ from py_anndata_visualizer.tools.region_functions import (
     load_manual_masks,
     save_region_group_to_obs,
 )
+from py_anndata_visualizer.tools.callback_functions import save_obs_column
+from py_anndata_visualizer.tools.region_functions import _cache_get
 
 _SPATIAL = np.array([
     [0.0, 0.0], [1.0, 1.0], [0.5, 0.5], [2.0, 2.0], [10.0, 10.0],
@@ -59,9 +61,9 @@ def test_recapture_updates_json_safe_cache():
     adata = _make_adata()
     payload = {"polygons": [{"name": "R", "polygons": [_SQUARE]}], "embedding": "spatial"}
     recapture_region_cells({"payload": json.dumps(payload)}, adata=adata)
-    cache = json.loads(adata.uns["_sel_idx_cache_"])  # must be valid JSON (the int64 bug)
-    assert sorted(cache["R"]) == _INSIDE
-    assert all(isinstance(i, int) for i in cache["R"])
+    assert "_sel_idx_cache_" not in adata.uns          # in-memory only, never in the h5ad
+    cache = _cache_get(adata, "_sel_idx_cache_")
+    assert sorted(cache["R"].tolist()) == _INSIDE
 
 
 def test_recapture_empty_polygon_reports_failure():
@@ -143,6 +145,53 @@ def test_region_group_missing_args_errors():
     assert save_region_group_to_obs({"group_name": "g"}, adata=adata)["type"] == "error"
 
 
+def test_save_obs_column_resolves_unloaded_cells_from_shape():
+    """Browser only knows loaded cells; server must label ALL cells inside the shape."""
+    adata = _make_adata()
+    sel = {"name": "S1", "tool": "polygon", "path": _SQUARE, "embedding": "spatial",
+           "indices": [0]}  # browser only saw cell 0
+    resp = save_obs_column({"columnName": "g", "selections": [sel]}, adata=adata)
+    assert resp["type"] == "success" and resp["labeled_cells"] == 5
+    col = adata.obs["g"]
+    assert [i for i, v in enumerate(col) if v == "S1"] == _INSIDE
+
+
+def test_save_obs_column_rectangle_and_overlap_and_fallback():
+    adata = _make_adata()
+    sels = [
+        {"name": "A", "tool": "polygon", "path": _SQUARE, "embedding": "spatial"},
+        {"name": "B", "tool": "rectangle", "path": [[-0.5, -0.5], [1.5, 1.5]], "embedding": "spatial"},
+        {"name": "C", "tool": "lasso", "path": None, "indices": [4, 9]},
+    ]
+    save_obs_column({"columnName": "g", "selections": sels}, adata=adata)
+    col = adata.obs["g"].astype(object).tolist()
+    assert col[0] == "B" and col[1] == "B" and col[2] == "B"   # B overrides A
+    assert col[3] == "A" and col[5] == "A"
+    assert col[4] == "C" and col[9] == "C"                     # index fallback
+    assert col[6] is np.nan or pd.isna(col[6])
+
+
+def test_save_obs_column_legacy_payload():
+    adata = _make_adata()
+    save_obs_column({"columnName": "g", "columnData": {"0": "X", "3": "Y"}}, adata=adata)
+    assert adata.obs["g"].iloc[0] == "X" and adata.obs["g"].iloc[3] == "Y"
+    assert adata.obs["g"].notna().sum() == 2
+
+
+def test_save_obs_column_scales_to_millions():
+    import time
+    n = 2_000_000
+    adata = ad.AnnData(X=np.zeros((n, 1), dtype=np.float32),
+                       obs=pd.DataFrame(index=[str(i) for i in range(n)]))
+    adata.obsm["spatial"] = np.random.default_rng(0).uniform(0, 100, (n, 2))
+    t = time.time()
+    save_obs_column({"columnName": "g", "selections": [
+        {"name": "S", "tool": "rectangle", "path": [[0, 0], [50, 50]], "embedding": "spatial"}]},
+        adata=adata)
+    assert time.time() - t < 20
+    assert 0.2 < adata.obs["g"].notna().mean() < 0.3
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     failures = 0
@@ -155,3 +204,31 @@ if __name__ == "__main__":
             print(f"FAIL  {t.__name__}: {type(e).__name__}: {e}")
     print(f"\n{len(tests) - failures}/{len(tests)} passed")
     raise SystemExit(1 if failures else 0)
+
+
+# ---------------------------------------------------------------------------
+# _cells_in_rings: spatial index + memo
+# ---------------------------------------------------------------------------
+def test_cells_in_rings_matches_bruteforce_and_invalidates():
+    from matplotlib.path import Path as MplPath
+    from py_anndata_visualizer.tools.region_functions import _cells_in_rings
+
+    rng = np.random.default_rng(1)
+    xy = rng.uniform(0, 100, (5000, 2))
+    adata = ad.AnnData(np.zeros((5000, 1), dtype=np.float32))
+    adata.obsm["spatial"] = xy
+    rings = [[[10, 10], [40, 10], [40, 40], [10, 40]], [[60, 60], [90, 60], [75, 90]]]
+
+    got = _cells_in_rings(adata.obsm["spatial"][:, :2], rings, adata)
+    want = np.zeros(len(xy), bool)
+    for r in rings:
+        want |= MplPath(np.array(r, float)).contains_points(xy)
+    assert set(got.tolist()) == set(np.flatnonzero(want).tolist())
+    assert _cells_in_rings(adata.obsm["spatial"][:, :2], rings, adata) is got   # memoised
+
+    adata.obsm["spatial"] = xy + 50.0                                           # layout replaced
+    got2 = _cells_in_rings(adata.obsm["spatial"][:, :2], rings, adata)
+    want2 = np.zeros(len(xy), bool)
+    for r in rings:
+        want2 |= MplPath(np.array(r, float)).contains_points(xy + 50.0)
+    assert set(got2.tolist()) == set(np.flatnonzero(want2).tolist())

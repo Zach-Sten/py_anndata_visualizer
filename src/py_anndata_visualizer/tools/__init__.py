@@ -59,6 +59,10 @@ from .heatmap_functions import (
     compute_heatmap_bins,
 )
 
+from .composition_functions import (
+    compute_stacked_bar,
+)
+
 __all__ = [
     # Utils
     "_pack_coords_binary",
@@ -103,4 +107,5 @@ __all__ = [
     
     # Heatmap functions
     "compute_heatmap_bins",
+    "compute_stacked_bar",
 ]

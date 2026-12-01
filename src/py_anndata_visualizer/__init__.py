@@ -77,6 +77,7 @@ from .tools import (
     
     # Heatmap functions
     compute_heatmap_bins,
+    compute_stacked_bar,
 )
 
 __all__ = [
@@ -127,4 +128,5 @@ __all__ = [
     
     # Heatmap functions
     "compute_heatmap_bins",
+    "compute_stacked_bar",
 ]

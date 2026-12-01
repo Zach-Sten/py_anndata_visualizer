@@ -11,6 +11,8 @@ import json
 import os
 import traceback
 import uuid
+
+from .. import debuglog as _dbg
 import zlib
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
@@ -261,6 +263,40 @@ def _build_container_html(iframe_id: str, height: int) -> str:
     <canvas id="heatmap_scale_{iframe_id}" width="400" height="30" style="display:block; margin-bottom:4px;"></canvas>
     <canvas id="heatmap_canvas_{iframe_id}" width="400" height="60" style="display:block;"></canvas>
   </div>
+
+  <!-- Composition (stacked bar) panel: samples x Color-By categories, hidden by default -->
+  <div id="stackbar_panel_{iframe_id}"
+       style="flex: 0 0 auto; display:none; background:transparent; border:1px solid rgba(14,165,233,0.3);
+              border-radius:0 0 6px 6px; border-top:2px solid rgba(14,165,233,0.4);
+              padding:10px 12px; box-sizing:border-box; position:relative; max-height:320px; overflow:auto;">
+    <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:6px; gap:10px;">
+      <span style="font-size:12px; font-weight:700; color:#0284c7;" id="stackbar_title_{iframe_id}">composition</span>
+      <div style="display:flex; gap:10px; align-items:center;">
+        <span style="font-size:10px; color:#888; font-family:system-ui,-apple-system,sans-serif;" id="stackbar_info_{iframe_id}"></span>
+        <select id="stackbar_mode_{iframe_id}"
+                style="font-size:10px; padding:3px 5px; border:1px solid rgba(14,165,233,0.3); border-radius:4px; background:#fff; color:#333;">
+          <option value="fraction">% of sample</option>
+          <option value="count">cell count</option>
+        </select>
+        <button id="stackbar_csv_{iframe_id}" title="Save counts as CSV"
+                style="height:28px; padding:0 8px; border-radius:6px; border:1px solid rgba(14,165,233,0.3);
+                       background:rgba(14,165,233,0.12); color:#0284c7; font-size:10px; font-weight:700; cursor:pointer;">CSV</button>
+        <button id="stackbar_camera_{iframe_id}" title="Export stacked bar as PNG"
+                style="width:28px; height:28px; border-radius:6px; border:1px solid rgba(14,165,233,0.3);
+                       background:rgba(14,165,233,0.15); cursor:pointer; display:flex;
+                       align-items:center; justify-content:center; padding:0;">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#38bdf8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"></path>
+            <circle cx="12" cy="13" r="4"></circle>
+          </svg>
+        </button>
+        <button id="stackbar_close_{iframe_id}" title="Hide"
+                style="width:24px; height:24px; border-radius:6px; border:none; background:transparent;
+                       color:#888; font-size:16px; line-height:1; cursor:pointer;">×</button>
+      </div>
+    </div>
+    <canvas id="stackbar_canvas_{iframe_id}" width="400" height="60" style="display:block;"></canvas>
+  </div>
   </div>
 </div>
 
@@ -333,6 +369,7 @@ def link_buttons_to_python(
     iframe_id = f"iframe_{uuid.uuid4().hex}"
     output = widgets.Output()
 
+    _dbg.start()
     button_ids = list(button_callbacks.keys())
     button_ids_js = json.dumps(button_ids)
     initial_data_js = json.dumps(initial_data)
@@ -671,11 +708,13 @@ def link_buttons_to_python(
                             print(f"[Python] Request data: {request_data}")
 
                     cb = button_callbacks[button_id]
-                    result = cb(request_data, **callback_args)
+                    with _dbg.track(button_id, len(bridge_value or "")):
+                        result = cb(request_data, **callback_args)
 
                     serialized = _serialize_result(result)
                     json_str = json.dumps(serialized)
                     size = len(json_str.encode("utf-8"))
+                    _dbg.log(f"  RESULT {button_id} type={serialized.get('type')} size={size:,}B")
                     # layout_coords responses are already gzip-compressed binary — exempt from size check
                     if size > max_result_size and serialized.get("type") != "layout_coords":
                         serialized = {"type": "error", "message": f"Result too large: {size:,} bytes"}

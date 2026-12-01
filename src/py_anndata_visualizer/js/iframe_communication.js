@@ -39,7 +39,7 @@
     "computeLayoutBtn", "deleteLayoutBtn", "loadLayoutBtn", "saveLayoutBtn",
     "viewportBtn", "chunkBtn", "loadEmbeddingBtn", "__save_obs_column__",
     "dbscanBtn", "alphaShapeBtn", "saveRegionMasksBtn", "loadRegionMasksBtn", "recomputeRegionPolygonsBtn",
-    "computeHeatmapBtn",
+    "computeHeatmapBtn", "computeStackedBarBtn",
     "saveManualMasksBtn", "loadManualMasksBtn",
     "saveRegionGroupToObsBtn",
     "recaptureRegionCellsBtn", "recaptureRegionCellsPyBtn",

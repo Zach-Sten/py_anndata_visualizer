@@ -31,3 +31,6 @@ __MACOSX/
 **/*.rds
 **/*.Rds
 **/*.RData
+
+pyav_debug.log
+pyav_fault.log

@@ -23,6 +23,7 @@ import pandas as pd
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 import anndata as ad
+from py_anndata_visualizer.tools.region_functions import _cache_get
 from py_anndata_visualizer.tools.region_functions import (
     run_dbscan,
     compute_alpha_shapes,
@@ -73,11 +74,12 @@ def test_dbscan_caches_json_safe_indices():
     run_dbscan({"column": "all_cells", "eps": 2, "min_samples": 3, "sample_id": "sample"}, adata=adata)
     run_dbscan({"continue": True}, adata=adata)
 
-    raw = adata.uns["_dbscan_tmp"]
-    cached = json.loads(raw)  # must be valid JSON (no numpy scalars)
+    # Scratch cache lives in memory, NOT in adata.uns (keeps the .h5ad small)
+    assert "_dbscan_tmp" not in adata.uns
+    cached = _cache_get(adata, "_dbscan_tmp")
     assert len(cached) == 4
     for name, idx in cached.items():
-        assert all(isinstance(i, int) for i in idx), f"{name} has non-int indices"
+        assert idx.dtype == np.int64, f"{name} has non-int64 indices"
         assert len(idx) == 9  # each blob has 9 cells
 
 

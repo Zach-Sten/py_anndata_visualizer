@@ -237,6 +237,11 @@
           buttonId: "__save_obs_column__",
           data: {{
             columnName: event.data.columnName,
+            embedding: resolveEmbeddingKey(),
+            selections: JSON.stringify((event.data.selections || []).map(sel => ({{
+              ...sel,
+              embedding: sel.embedding === "layout" && activeLayoutName ? activeLayoutName : sel.embedding
+            }}))),
             columnData: event.data.columnData
           }},
           type: "button_click",
@@ -618,6 +623,23 @@
         }});
       }}
       
+      // Composition (stacked bar): request counts from Python / render result / hide
+      if (event.data.type === "compute_stacked_bar" && event.data.iframeId === iframeId) {{
+        window["_requests_" + iframeId].push({{
+          buttonId: "computeStackedBarBtn",
+          data: {{ column: event.data.column }},
+          type: "button_click",
+          iframeId: iframeId
+        }});
+      }}
+      if (event.data.type === "stacked_bar_result" && event.data.iframeId === iframeId) {{
+        renderStackedBarPanel(event.data);
+      }}
+      if (event.data.type === "hide_stacked_bar" && event.data.iframeId === iframeId) {{
+        const p = document.getElementById("stackbar_panel_" + iframeId);
+        if (p) p.style.display = "none";
+      }}
+      
       // Heatmap tool: canvas-only messages (ribbon display, bin overlay)
       if (event.data.type === "show_heatmap_ribbon" ||
           event.data.type === "clear_heatmap_ribbon" ||
@@ -951,7 +973,7 @@
     // Start the watchdog once (after chunk 0 is in) so lost requests self-heal.
     if (!chunkWatchdogStarted) {{
       chunkWatchdogStarted = true;
-      setInterval(chunkWatchdogTick, 2000);
+      chunkWatchdogTimer = setInterval(chunkWatchdogTick, 2000);
     }}
   }}
   
@@ -979,25 +1001,45 @@
   // ----------------------------
   let lastChunkRequestTime = 0;
   let chunkWatchdogStarted = false;
+  let chunkWatchdogTimer = null;
   const chunkRetries = {{}};
   const MAX_CHUNK_RETRIES = 8;
   const CHUNK_TIMEOUT_MS = 8000;
+  // A busy kernel (e.g. a long save on a multi-million-cell dataset) answers nothing until it
+  // finishes. Back the timeout off per retry so we don't queue a pile of duplicate jobs, and
+  // defer an exhausted chunk to a later pass instead of marking it loaded with no data.
+  const MAX_CHUNK_PASSES = 3;
+  const deferredChunks = new Set();
+  let chunkPass = 1;
 
   function chunkWatchdogTick() {{
+    // Orphaned widget (output cleared / cell re-run): stop retrying forever.
+    if (!document.getElementById("plot_panel_" + iframeId)) {{
+      clearInterval(chunkWatchdogTimer);
+      return;
+    }}
     if (isFullyLoaded || CHUNKS_LOADED.size >= NUM_CHUNKS) return;
     if (chunkProcessingLock) return;              // a chunk is being written — leave it
     if (!lastChunkRequestTime) return;            // nothing requested yet
-    if (Date.now() - lastChunkRequestTime < CHUNK_TIMEOUT_MS) return;  // still has time
+    const c = lastRequestedChunk;
+    const backoff = Math.min(1 + (chunkRetries[c] || 0), 6);   // 8s, 16s, ... capped at 48s
+    if (Date.now() - lastChunkRequestTime < CHUNK_TIMEOUT_MS * backoff) return;  // still has time
 
     // No progress since the last request within the timeout — treat it as lost.
-    const c = lastRequestedChunk;
     chunkRetries[c] = (chunkRetries[c] || 0) + 1;
     isLoadingChunk = false;
     if (chunkRetries[c] > MAX_CHUNK_RETRIES) {{
-      console.warn("[Chunk] watchdog: chunk", c, "unrecoverable after",
-                   MAX_CHUNK_RETRIES, "retries — skipping so load can finish");
-      CHUNKS_LOADED.add(c);
-      updateLoadingProgress();
+      chunkRetries[c] = 0;
+      if (chunkPass >= MAX_CHUNK_PASSES) {{
+        console.warn("[Chunk] watchdog: chunk", c, "unrecoverable after", MAX_CHUNK_PASSES,
+                     "passes — skipping. Some cells are not loaded in the browser; saves that use",
+                     "selection shapes/regions still resolve them server-side.");
+        CHUNKS_LOADED.add(c);
+        updateLoadingProgress();
+      }} else {{
+        console.warn("[Chunk] watchdog: chunk", c, "deferred to a later pass (kernel busy?)");
+        deferredChunks.add(c);
+      }}
     }} else {{
       console.warn("[Chunk] watchdog: chunk", c, "no response in",
                    (CHUNK_TIMEOUT_MS / 1000) + "s — retry", chunkRetries[c]);
@@ -1128,9 +1170,18 @@
     // Find first missing chunk
     let nextChunk = null;
     for (let c = 1; c < NUM_CHUNKS; c++) {{
-      if (!CHUNKS_LOADED.has(c)) {{
+      if (!CHUNKS_LOADED.has(c) && !deferredChunks.has(c)) {{
         nextChunk = c;
         break;
+      }}
+    }}
+    if (nextChunk === null && deferredChunks.size > 0) {{
+      // Everything else is in; start another pass over the deferred chunks.
+      chunkPass++;
+      console.warn("[Chunk] starting retry pass", chunkPass, "for", deferredChunks.size, "deferred chunks");
+      deferredChunks.clear();
+      for (let c = 1; c < NUM_CHUNKS; c++) {{
+        if (!CHUNKS_LOADED.has(c)) {{ nextChunk = c; break; }}
       }}
     }}
     
@@ -3406,6 +3457,154 @@
     renderHeatmapScale(gMin, gMax, rowLabelWidth, totalW);
   }}
   
+  // ----------------------------
+  // Composition (stacked bar) panel — samples on x, Color-By categories stacked
+  // ----------------------------
+  let _lastStackBar = null;
+  let _stackBarRects = [];
+
+  function _stackBarMode() {{
+    const sel = document.getElementById("stackbar_mode_" + iframeId);
+    return sel ? sel.value : "fraction";
+  }}
+
+  function renderStackedBarPanel(data) {{
+    _lastStackBar = data;
+    const panelEl = document.getElementById("stackbar_panel_" + iframeId);
+    const cv = document.getElementById("stackbar_canvas_" + iframeId);
+    if (!panelEl || !cv) return;
+    panelEl.style.display = "block";
+
+    const samples = data.samples || [];
+    const cats = data.categories || [];
+    const counts = data.counts || [];            // [category][sample]
+    const colors = data.colors || [];
+    const frac = _stackBarMode() === "fraction";
+    const titleEl = document.getElementById("stackbar_title_" + iframeId);
+    if (titleEl) titleEl.textContent = `${{data.column}} composition by ${{data.sample_col}}`;
+    const infoEl = document.getElementById("stackbar_info_" + iframeId);
+    if (infoEl) infoEl.textContent = `${{samples.length}} samples × ${{cats.length}} types (${{(data.total_cells || 0).toLocaleString()}} cells)`;
+
+    const nS = samples.length;
+    const totals = samples.map((_, si) => cats.reduce((a, _c, ci) => a + (counts[ci][si] || 0), 0));
+    const yMax = frac ? 1 : Math.max(1, ...totals);
+
+    const dpr = window.devicePixelRatio || 1;
+    const W = Math.max(panelEl.clientWidth - 24, 320);
+    const legendW = 150;
+    const maxLabel = Math.max(0, ...samples.map(s => s.length));
+    const bottom = Math.min(90, 14 + maxLabel * 5.2);
+    const H = 250;
+    const left = 46, top = 8;
+    const plotW = Math.max(60, W - left - legendW - 12), plotH = H - top - bottom;
+
+    cv.width = W * dpr; cv.height = H * dpr;
+    cv.style.width = W + "px"; cv.style.height = H + "px";
+    const ctx = cv.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, W, H);      // solid bg so PNG export reads anywhere
+
+    // y axis
+    ctx.font = "10px ui-monospace, monospace"; ctx.textAlign = "right"; ctx.textBaseline = "middle";
+    ctx.strokeStyle = "rgba(0,0,0,0.08)"; ctx.fillStyle = "#555"; ctx.lineWidth = 1;
+    for (let i = 0; i <= 4; i++) {{
+      const v = yMax * i / 4, y = top + plotH - plotH * i / 4;
+      ctx.beginPath(); ctx.moveTo(left, y); ctx.lineTo(left + plotW, y); ctx.stroke();
+      ctx.fillText(frac ? Math.round(v * 100) + "%" : (v >= 1000 ? (v / 1000).toFixed(v >= 10000 ? 0 : 1) + "k" : String(Math.round(v))), left - 5, y);
+    }}
+
+    // bars
+    const slot = plotW / Math.max(1, nS);
+    const bw = Math.max(1, Math.min(48, slot * 0.8));
+    _stackBarRects = [];
+    samples.forEach((s, si) => {{
+      const x = left + si * slot + (slot - bw) / 2;
+      let yCursor = top + plotH;
+      cats.forEach((c, ci) => {{
+        const n = counts[ci][si] || 0;
+        if (!n) return;
+        const h = plotH * (n / (frac ? (totals[si] || 1) : yMax));
+        yCursor -= h;
+        ctx.fillStyle = colors[ci] || "#999";
+        ctx.fillRect(x, yCursor, bw, Math.max(h, 0.5));
+        _stackBarRects.push({{ x, y: yCursor, w: bw, h, s, c, n, tot: totals[si] }});
+      }});
+    }});
+
+    // x labels (thin out when crowded)
+    const every = Math.max(1, Math.ceil(11 / Math.max(slot, 1)));
+    ctx.fillStyle = "#555"; ctx.textAlign = "right"; ctx.textBaseline = "middle";
+    ctx.font = "10px ui-monospace, monospace";
+    samples.forEach((s, si) => {{
+      if (si % every) return;
+      ctx.save();
+      ctx.translate(left + si * slot + slot / 2, top + plotH + 6);
+      ctx.rotate(-Math.PI / 4);
+      ctx.fillText(s.length > 16 ? s.slice(0, 15) + "…" : s, 0, 0);
+      ctx.restore();
+    }});
+
+    // legend (right, wraps off the bottom if many types — panel scrolls)
+    ctx.textAlign = "left"; ctx.textBaseline = "middle";
+    const lx = left + plotW + 14, rowH = 15;
+    const legendRows = Math.floor((H - 8) / rowH);
+    cats.slice(0, legendRows).forEach((c, ci) => {{
+      const y = 8 + ci * rowH;
+      ctx.fillStyle = colors[ci] || "#999"; ctx.fillRect(lx, y, 10, 10);
+      ctx.fillStyle = "#444"; ctx.font = "10px system-ui, sans-serif";
+      ctx.fillText(c.length > 18 ? c.slice(0, 17) + "…" : c, lx + 15, y + 5);
+    }});
+    if (cats.length > legendRows) {{
+      ctx.fillStyle = "#888"; ctx.fillText(`+${{cats.length - legendRows}} more`, lx, 8 + legendRows * rowH + 5);
+    }}
+  }}
+
+  (function wireStackedBarPanel() {{
+    const cv = document.getElementById("stackbar_canvas_" + iframeId);
+    const infoEl = () => document.getElementById("stackbar_info_" + iframeId);
+    if (cv) {{
+      cv.addEventListener("mousemove", (e) => {{
+        const r = cv.getBoundingClientRect();
+        const mx = e.clientX - r.left, my = e.clientY - r.top;
+        const hit = _stackBarRects.find(b => mx >= b.x && mx <= b.x + b.w && my >= b.y && my <= b.y + b.h);
+        const el = infoEl();
+        if (!el || !_lastStackBar) return;
+        el.textContent = hit
+          ? `${{hit.s}} · ${{hit.c}}: ${{hit.n.toLocaleString()}} (${{(100 * hit.n / (hit.tot || 1)).toFixed(1)}}%)`
+          : `${{_lastStackBar.samples.length}} samples × ${{_lastStackBar.categories.length}} types (${{(_lastStackBar.total_cells || 0).toLocaleString()}} cells)`;
+      }});
+    }}
+    const mode = document.getElementById("stackbar_mode_" + iframeId);
+    if (mode) mode.addEventListener("change", () => {{ if (_lastStackBar) renderStackedBarPanel(_lastStackBar); }});
+    const close = document.getElementById("stackbar_close_" + iframeId);
+    if (close) close.addEventListener("click", () => {{
+      const p = document.getElementById("stackbar_panel_" + iframeId); if (p) p.style.display = "none";
+    }});
+    const cam = document.getElementById("stackbar_camera_" + iframeId);
+    if (cam) cam.addEventListener("click", () => {{
+      if (!cv || !_lastStackBar) return;
+      const name = prompt("Enter filename for stacked bar PNG:", "composition_" + new Date().toISOString().slice(0, 10));
+      if (!name || !name.trim()) return;
+      const a = document.createElement("a");
+      a.download = name.trim() + ".png"; a.href = cv.toDataURL("image/png"); a.click();
+    }});
+    const csv = document.getElementById("stackbar_csv_" + iframeId);
+    if (csv) csv.addEventListener("click", () => {{
+      const d = _lastStackBar; if (!d) return;
+      const q = (v) => '"' + String(v).replace(/"/g, '""') + '"';
+      const metaCols = Object.keys(d.sample_meta || {{}});
+      const lines = [[q(d.sample_col), ...metaCols.map(q), ...d.categories.map(q)].join(",")];
+      d.samples.forEach((s, si) => lines.push([q(s), ...metaCols.map(m => q(d.sample_meta[m][si])),
+        ...d.categories.map((_, ci) => d.counts[ci][si] || 0)].join(",")));
+      const name = prompt("Enter filename for counts CSV:", "composition_" + new Date().toISOString().slice(0, 10));
+      if (!name || !name.trim()) return;
+      const a = document.createElement("a");
+      a.download = name.trim() + ".csv";
+      a.href = URL.createObjectURL(new Blob([lines.join("\n")], {{ type: "text/csv" }}));
+      a.click();
+    }});
+  }})();
+
   // Colormap function for heatmap — uses the same colormap as GEX
   function viridisHex(t) {{
     const rgb = cmapRGB(Math.max(0, Math.min(1, t)), currentColormap);

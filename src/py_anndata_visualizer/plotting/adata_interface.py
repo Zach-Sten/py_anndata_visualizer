@@ -49,6 +49,7 @@ from ..tools.region_functions import (
 from ..tools.heatmap_functions import (
     compute_heatmap_bins,
 )
+from ..tools.composition_functions import compute_stacked_bar
 from ..bridge.link_buttons import link_buttons_to_python
 
 
@@ -240,6 +241,9 @@ def create_adata_interface(
     def _compute_heatmap_bins(data, adata=None, __sample_idx=None, **kwargs):
         return compute_heatmap_bins(data, adata=adata, __sample_id__=_active_sample_id(adata))
 
+    def _compute_stacked_bar(data, adata=None, __sample_idx=None, **kwargs):
+        return compute_stacked_bar(data, adata=adata, __sample_id__=_active_sample_id(adata))
+
     def _save_manual_masks(data, adata=None, __sample_idx=None, **kwargs):
         return save_manual_masks(data, adata=adata, __sample_id__=_active_sample_id(adata))
 
@@ -309,6 +313,7 @@ def create_adata_interface(
 
             # Heatmap functions
             "computeHeatmapBtn": _compute_heatmap_bins,
+            "computeStackedBarBtn": _compute_stacked_bar,
             
             # Manual selection mask functions
             "saveManualMasksBtn": _save_manual_masks,
