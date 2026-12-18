@@ -27,7 +27,7 @@ With sample layout support:
     >>> create_adata_interface(adata, figsize=(1000, 700), sample_id="sample")
 """
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 # Main interface
 from .plotting import create_adata_interface
